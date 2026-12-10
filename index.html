@@ -2539,6 +2539,7 @@
     const INTERNSHIP_MAP = new Map(INTERNSHIPS.map((i) => [i.id, i]));
 
     const STORAGE_KEY = "sushi_internship_workbench_v3";
+    const DEVICE_ID_KEY = "sushi_internship_device_id_v1";
     const PREV_V2_STORAGE_KEY = "sushi_internship_workbench_v2";
     const LEGACY_STORAGE_KEY = "internship_explorer_state_v1";
     const WIN_NAME_PREFIX = "SUSHI_WB_V3:";
@@ -2673,12 +2674,13 @@
 
     const state = {
       theme: "light",    // "light" | "espresso"
+      deviceId: null,
       myProfileId: null,
       viewingProfileId: null,
       tutorialDone: false,
       syncUrl: DEFAULT_TEAM_SYNC_URL,
       syncDisconnected: false,
-      profiles: {},      // { [id]: { id, name, avatarId, updatedAt, statusMap, notes, compareIds } }
+      profiles: {},      // { [id]: { id, name, avatarId, ownerDeviceId, updatedAt, statusMap, notes, compareIds } }
       guestData: {
         statusMap: {},
         notes: {},
@@ -2723,6 +2725,52 @@
       return svg;
     }
 
+    function generateDeviceId() {
+      try {
+        if (window.crypto && typeof window.crypto.randomUUID === "function") {
+          return window.crypto.randomUUID().replace(/[^a-zA-Z0-9_-]/g, "");
+        }
+      } catch (_) {}
+      return `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+
+    function getOrCreateDeviceId() {
+      if (state.deviceId) return state.deviceId;
+      let stored = "";
+      try {
+        stored = localStorage.getItem(DEVICE_ID_KEY) || "";
+      } catch (_) {}
+      stored = stored.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+      if (!stored) {
+        stored = generateDeviceId();
+        try {
+          localStorage.setItem(DEVICE_ID_KEY, stored);
+        } catch (_) {}
+      }
+      state.deviceId = stored;
+      return stored;
+    }
+
+    function isProfileOwnedByThisDevice(profile) {
+      if (!profile || !profile.ownerDeviceId) return false;
+      return profile.ownerDeviceId === getOrCreateDeviceId();
+    }
+
+    function enforceDeviceProfileOwnership() {
+      const myDeviceId = getOrCreateDeviceId();
+      if (state.myProfileId && state.profiles[state.myProfileId]) {
+        const mine = state.profiles[state.myProfileId];
+        if (!mine.ownerDeviceId) {
+          mine.ownerDeviceId = myDeviceId;
+        } else if (mine.ownerDeviceId !== myDeviceId) {
+          if (!state.viewingProfileId) {
+            state.viewingProfileId = state.myProfileId;
+          }
+          state.myProfileId = null;
+        }
+      }
+    }
+
     function getActiveProfile() {
       if (state.viewingProfileId && state.profiles[state.viewingProfileId]) {
         return state.profiles[state.viewingProfileId];
@@ -2734,11 +2782,16 @@
     }
 
     function isReadOnlyViewing() {
-      return Boolean(
-        state.viewingProfileId &&
-        state.profiles[state.viewingProfileId] &&
-        state.viewingProfileId !== state.myProfileId
-      );
+      if (state.viewingProfileId && state.profiles[state.viewingProfileId]) {
+        return (
+          state.viewingProfileId !== state.myProfileId ||
+          !isProfileOwnedByThisDevice(state.profiles[state.viewingProfileId])
+        );
+      }
+      if (state.myProfileId && state.profiles[state.myProfileId] && !isProfileOwnedByThisDevice(state.profiles[state.myProfileId])) {
+        return true;
+      }
+      return false;
     }
 
     function getWorkingData() {
@@ -2793,11 +2846,15 @@
       const cleanName = typeof raw.name === "string" ? raw.name.trim().slice(0, 32) : "";
       if (!cleanName) return null;
       const avatarId = Number.isInteger(raw.avatarId) && raw.avatarId >= 0 && raw.avatarId < AVATARS.length ? raw.avatarId : 0;
+      const ownerDeviceId = typeof raw.ownerDeviceId === "string"
+        ? raw.ownerDeviceId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64)
+        : "";
       const updatedAt = typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString();
       return {
         id: cleanId,
         name: cleanName,
         avatarId,
+        ownerDeviceId,
         updatedAt,
         statusMap: sanitizeStatusMap(raw.statusMap),
         notes: sanitizeNotes(raw.notes),
@@ -2892,6 +2949,14 @@
         state.theme = parsed.theme;
       }
 
+      if (typeof parsed.deviceId === "string") {
+        const cleanDev = parsed.deviceId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+        if (cleanDev) {
+          state.deviceId = cleanDev;
+          try { localStorage.setItem(DEVICE_ID_KEY, cleanDev); } catch (_) {}
+        }
+      }
+
       if (typeof parsed.syncDisconnected === "boolean") {
         state.syncDisconnected = parsed.syncDisconnected;
       }
@@ -2967,6 +3032,7 @@
         if (typeof f.search === "string") state.filters.search = f.search.slice(0, 200);
       }
 
+      enforceDeviceProfileOwnership();
       return true;
     }
 
@@ -3071,6 +3137,7 @@
       const jsonStr = JSON.stringify({
         version: 3,
         theme: state.theme,
+        deviceId: getOrCreateDeviceId(),
         myProfileId: state.myProfileId,
         viewingProfileId: state.viewingProfileId,
         tutorialDone: state.tutorialDone,
@@ -4561,6 +4628,7 @@
         setToast("Copy failed — select and copy manually");
       }
       ta.remove();
+      enforceDeviceProfileOwnership();
       return true;
     }
 
@@ -4585,7 +4653,7 @@
 
     let syncPushTimer = null;
     async function syncPushProfile(profile) {
-      if (!state.syncUrl || !profile) return false;
+      if (!state.syncUrl || !profile || !isProfileOwnedByThisDevice(profile)) return false;
       try {
         updateSyncPill("Syncing...", true);
         const res = await fetch(`${state.syncUrl}/workbench_profiles/${encodeURIComponent(profile.id)}.json`, {
@@ -4630,13 +4698,15 @@
             const local = state.profiles[clean.id];
             const localTs = local ? Date.parse(local.updatedAt) || 0 : 0;
             const remoteTs = Date.parse(clean.updatedAt) || 0;
-            if (!local || remoteTs > localTs) {
+            const remoteOwnsDifferentDevice = Boolean(clean.ownerDeviceId && clean.ownerDeviceId !== getOrCreateDeviceId());
+            if (!local || remoteTs > localTs || (remoteOwnsDifferentDevice && !local.ownerDeviceId)) {
               state.profiles[clean.id] = clean;
               mergedCount += 1;
             }
           }
         }
-        if (state.myProfileId && state.profiles[state.myProfileId]) {
+        enforceDeviceProfileOwnership();
+        if (state.myProfileId && state.profiles[state.myProfileId] && isProfileOwnedByThisDevice(state.profiles[state.myProfileId])) {
           await syncPushProfile(state.profiles[state.myProfileId]);
         }
         saveState();
@@ -4694,18 +4764,24 @@
     }
 
     function switchToMyProfile(id) {
-      if (!state.profiles[id]) return;
+      const prof = state.profiles[id];
+      if (!prof) return;
+      if (!isProfileOwnedByThisDevice(prof)) {
+        setToast(`Read-only: ${prof.name}'s profile was created on another device`);
+        return;
+      }
       state.myProfileId = id;
       state.viewingProfileId = null;
       try { sessionStorage.setItem("sushi_wb_skip_welcome", "1"); } catch (_) {}
       saveState();
       refreshAllWorkbenchViews({ animateRows: true });
-      setToast(`Active profile: ${state.profiles[id].name}`);
+      setToast(`Active profile: ${prof.name}`);
     }
 
     function viewProfileInWorkbench(id) {
-      if (!state.profiles[id]) return;
-      if (id === state.myProfileId) {
+      const prof = state.profiles[id];
+      if (!prof) return;
+      if (id === state.myProfileId && isProfileOwnedByThisDevice(prof)) {
         state.viewingProfileId = null;
       } else {
         state.viewingProfileId = id;
@@ -4915,6 +4991,7 @@
             id: newId,
             name,
             avatarId: profileHubState.draftAvatarId,
+            ownerDeviceId: getOrCreateDeviceId(),
             updatedAt: new Date().toISOString(),
             statusMap: seedGuest ? { ...state.guestData.statusMap } : {},
             notes: seedGuest ? { ...state.guestData.notes } : {},
@@ -4970,21 +5047,12 @@
         btnGroup.style.flexWrap = "wrap";
         btnGroup.style.gap = "6px";
 
+        const isOwned = isProfileOwnedByThisDevice(prof);
         const openWbBtn = document.createElement("button");
         openWbBtn.type = "button";
         openWbBtn.className = "btn btn-teal-solid";
-        openWbBtn.textContent = prof.id === state.myProfileId ? "Open My Workbench" : "Explore in Workbench (Read-Only)";
+        openWbBtn.textContent = (prof.id === state.myProfileId && isOwned) ? "Open My Workbench" : "Explore in Workbench (Read-Only)";
         openWbBtn.addEventListener("click", () => viewProfileInWorkbench(prof.id));
-
-        const useBtn = document.createElement("button");
-        useBtn.type = "button";
-        useBtn.className = "btn";
-        useBtn.textContent = prof.id === state.myProfileId ? "Active Profile" : "Switch / Edit as This Profile";
-        useBtn.disabled = prof.id === state.myProfileId;
-        useBtn.addEventListener("click", () => {
-          switchToMyProfile(prof.id);
-          renderProfilesDialog();
-        });
 
         const copyCodeBtn = document.createElement("button");
         copyCodeBtn.type = "button";
@@ -5002,7 +5070,20 @@
           copyTextWithFeedback(buildProfileShareUrl(prof), `Copied ${prof.name}'s Share Link`);
         });
 
-        btnGroup.append(openWbBtn, useBtn, copyCodeBtn, copyLinkBtn);
+        if (isOwned) {
+          const useBtn = document.createElement("button");
+          useBtn.type = "button";
+          useBtn.className = "btn";
+          useBtn.textContent = prof.id === state.myProfileId ? "Active Profile" : "Switch / Edit as This Profile";
+          useBtn.disabled = prof.id === state.myProfileId;
+          useBtn.addEventListener("click", () => {
+            switchToMyProfile(prof.id);
+            renderProfilesDialog();
+          });
+          btnGroup.append(openWbBtn, useBtn, copyCodeBtn, copyLinkBtn);
+        } else {
+          btnGroup.append(openWbBtn, copyCodeBtn, copyLinkBtn, createTag("Other Device · View Only", ""));
+        }
         topRow.append(identity, btnGroup);
         headCard.append(topRow);
         wrap.append(headCard);
@@ -5082,10 +5163,10 @@
 
         const title = document.createElement("h2");
         title.className = "profile-panel-title";
-        title.textContent = "Load a Friend's Profile Code or Switch Devices";
+        title.textContent = "Load a Friend's Profile Code or Share Link (View-Only)";
         const sub = document.createElement("p");
         sub.className = "profile-panel-sub";
-        sub.textContent = "Paste an IWB1:... code or Share Link sent by a friend (or copied from your other device) to view or switch to that profile.";
+        sub.textContent = "Paste an IWB1:... code or Share Link sent by a friend to view their shortlist in Read-Only mode. Profiles created on other devices cannot be edited.";
 
         const stack = document.createElement("div");
         stack.className = "field-stack";
@@ -5107,47 +5188,34 @@
         const loadViewBtn = document.createElement("button");
         loadViewBtn.type = "submit";
         loadViewBtn.className = "btn btn-teal-solid";
-        loadViewBtn.textContent = "Load & View Profile";
+        loadViewBtn.textContent = "Load & View Profile (Read-Only)";
 
-        const loadMineBtn = document.createElement("button");
-        loadMineBtn.type = "button";
-        loadMineBtn.className = "btn";
-        loadMineBtn.textContent = "Load & Set as My Profile (Device Switch)";
-
-        const handleCodeLoad = (makeMine) => {
+        const handleCodeLoad = () => {
           const decoded = decodeProfileCode(ta.value);
           if (!decoded) {
             setToast("Invalid profile code or link");
             ta.focus();
             return;
           }
-          state.profiles[decoded.id] = decoded;
-          if (makeMine) {
-            state.myProfileId = decoded.id;
-            state.viewingProfileId = null;
+          const existing = state.profiles[decoded.id];
+          if (!existing || !isProfileOwnedByThisDevice(existing)) {
+            state.profiles[decoded.id] = decoded;
           }
           saveState();
-          syncPushProfile(decoded);
           refreshAllWorkbenchViews({ animateRows: true });
-          if (makeMine) {
-            closeTopLayer(els.profilesDialog);
-            setToast(`Switched to profile: ${decoded.name}`);
-          } else {
-            profileHubState.view = "inspect";
-            profileHubState.inspectId = decoded.id;
-            profileHubState.inspectTab = "shortlisted";
-            renderProfilesDialog();
-            setToast(`Loaded ${decoded.name}'s profile`);
-          }
+          profileHubState.view = "inspect";
+          profileHubState.inspectId = decoded.id;
+          profileHubState.inspectTab = "shortlisted";
+          renderProfilesDialog();
+          setToast(`Loaded ${decoded.name}'s profile (View-Only)`);
         };
 
         panel.addEventListener("submit", (e) => {
           e.preventDefault();
-          handleCodeLoad(false);
+          handleCodeLoad();
         });
-        loadMineBtn.addEventListener("click", () => handleCodeLoad(true));
 
-        actions.append(loadViewBtn, loadMineBtn);
+        actions.append(loadViewBtn);
         panel.append(title, sub, stack, actions);
 
         if (state.myProfileId && state.profiles[state.myProfileId]) {
@@ -5308,7 +5376,8 @@
 
           for (const prof of filtered) {
             const counts = computeCountsForMap(prof.statusMap);
-            const isMine = prof.id === state.myProfileId;
+            const isOwned = isProfileOwnedByThisDevice(prof);
+            const isMine = prof.id === state.myProfileId && isOwned;
             const isViewing = prof.id === state.viewingProfileId;
 
             const card = document.createElement("div");
@@ -5328,7 +5397,7 @@
             nm.textContent = prof.name;
             const sub = document.createElement("p");
             sub.className = "profile-card-sub";
-            sub.textContent = `${isMine ? "You · " : isViewing ? "Viewing · " : ""}${formatRelativeTime(prof.updatedAt)}`;
+            sub.textContent = `${isMine ? "You · " : isViewing ? "Viewing · " : !isOwned ? "View Only · " : ""}${formatRelativeTime(prof.updatedAt)}`;
             meta.append(nm, sub);
             head.append(av, meta);
 
@@ -5354,15 +5423,27 @@
               renderProfilesDialog();
             });
 
-            const useBtn = document.createElement("button");
-            useBtn.type = "button";
-            useBtn.className = "btn";
-            useBtn.textContent = isMine ? "Active" : "Use";
-            useBtn.disabled = isMine;
-            useBtn.addEventListener("click", () => {
-              switchToMyProfile(prof.id);
-              renderProfilesDialog();
-            });
+            actions.append(viewBtn);
+
+            if (isOwned) {
+              const useBtn = document.createElement("button");
+              useBtn.type = "button";
+              useBtn.className = "btn";
+              useBtn.textContent = isMine ? "Active" : "Use";
+              useBtn.disabled = isMine;
+              useBtn.addEventListener("click", () => {
+                switchToMyProfile(prof.id);
+                renderProfilesDialog();
+              });
+              actions.append(useBtn);
+            } else {
+              const exploreBtn = document.createElement("button");
+              exploreBtn.type = "button";
+              exploreBtn.className = "btn";
+              exploreBtn.textContent = "Explore (Read-Only)";
+              exploreBtn.addEventListener("click", () => viewProfileInWorkbench(prof.id));
+              actions.append(exploreBtn);
+            }
 
             const shareBtn = document.createElement("button");
             shareBtn.type = "button";
@@ -5372,7 +5453,7 @@
               copyTextWithFeedback(encodeProfileCode(prof), `Copied ${prof.name}'s Profile Code`);
             });
 
-            actions.append(viewBtn, useBtn, shareBtn);
+            actions.append(shareBtn);
             card.append(head, stats, actions);
             grid.append(card);
           }
@@ -5659,9 +5740,12 @@
         if (window.location.hash && window.location.hash.includes("p=IWB1:")) {
           const decoded = decodeProfileCode(window.location.hash);
           if (decoded) {
-            state.profiles[decoded.id] = decoded;
-            importedHashProfile = decoded;
-            if (decoded.id !== state.myProfileId) {
+            const existing = state.profiles[decoded.id];
+            if (!existing || !isProfileOwnedByThisDevice(existing)) {
+              state.profiles[decoded.id] = decoded;
+            }
+            importedHashProfile = state.profiles[decoded.id];
+            if (decoded.id !== state.myProfileId || !isProfileOwnedByThisDevice(importedHashProfile)) {
               state.viewingProfileId = decoded.id;
             }
           }
